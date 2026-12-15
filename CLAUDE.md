@@ -53,6 +53,7 @@ Errors are RFC 9457 problems with a `code`. Every write (login and logout too) n
 - **The proxy is an allow-list:** path under `/api/v1/` (checked on the raw text: no `..`, `%2e`, `%2f`, `//`, `;`), methods GET/POST/PUT/PATCH/DELETE, request headers `Accept`, `Content-Type`, `Idempotency-Key`, `X-Tenant-ID` only. The browser's `Authorization` and cookies are never forwarded, and upstream `Set-Cookie` never comes back. Requests over 64 KiB are refused.
 - **A new session id at every sign-in** (session fixation).
 - **No in-process state** (root contract): anything a second instance needs is in the session in Valkey.
+- The gateway rate-limits `/bff/api/v1/memberships/lookup` (finding a person by whole e-mail, to add them) per source address, besides `/bff/login`; keep these limits in step in `docker-compose.yml` and `INFRA/platform-infra/traefik/routes/platform-bff.yml`.
 - Settings come from the environment (`.env.example`), none in code. A new setting needs a placeholder in `application.properties` and a line in `.env.example` and `docker-compose.yml`.
 
 ## Known limits

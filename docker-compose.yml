@@ -52,6 +52,14 @@ services:
       - traefik.http.routers.platform-bff-login.middlewares=platform-bff-login-rate,platform-bff-body
       - traefik.http.middlewares.platform-bff-login-rate.ratelimit.average=2
       - traefik.http.middlewares.platform-bff-login-rate.ratelimit.burst=10
+      # Looking a person up by e-mail (adding a team member): limited per source address
+      - traefik.http.routers.platform-bff-lookup.rule=Host(`agentweb.platform.localhost`) && Path(`/bff/api/v1/memberships/lookup`)
+      - traefik.http.routers.platform-bff-lookup.entrypoints=web
+      - traefik.http.routers.platform-bff-lookup.priority=22
+      - traefik.http.routers.platform-bff-lookup.service=platform-bff
+      - traefik.http.routers.platform-bff-lookup.middlewares=platform-bff-lookup-rate,platform-bff-body
+      - traefik.http.middlewares.platform-bff-lookup-rate.ratelimit.average=1
+      - traefik.http.middlewares.platform-bff-lookup-rate.ratelimit.burst=20
 
 networks:
   platform-local:
