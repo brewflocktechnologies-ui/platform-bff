@@ -1,0 +1,59 @@
+# platform-bff as a container behind the shared local gateway.
+#
+# Prerequisite, the local platform stack with Keycloak and Valkey, and platform-core:
+#   INFRA/platform-infra   scripts/up-local.sh --all
+#
+# Start:  docker compose up --build
+# URL:    http://agentweb.platform.localhost/bff (the dashboard's own host name: one origin, no CORS)
+#
+# Values come from .env (copy .env.example). No port is published: the gateway is the only way in.
+name: platform-bff
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: platform-bff
+    environment:
+      PORT: "8082"
+      # Inside Docker the other services are reached by container name, not localhost.
+      KEYCLOAK_REALM_URL: http://platform-keycloak:8080/realms/platform-dev
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-platform-bff}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in .env}
+      CORE_URL: http://platform-core-service:8080
+      VALKEY_HOST: platform-valkey
+      VALKEY_PORT: "6379"
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?Set VALKEY_PASSWORD in .env}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://agentweb.platform.localhost}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      SESSION_IDLE_TIMEOUT: ${SESSION_IDLE_TIMEOUT:-30m}
+    networks:
+      - platform-local
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=platform-local
+      # Wins over the host-process routes in INFRA/platform-infra while this container is up.
+      - traefik.http.routers.platform-bff.rule=Host(`agentweb.platform.localhost`) && PathPrefix(`/bff`)
+      - traefik.http.routers.platform-bff.entrypoints=web
+      - traefik.http.routers.platform-bff.priority=20
+      - traefik.http.routers.platform-bff.middlewares=platform-bff-body
+      # Requests at most 64 KiB (413): no JSON of the API is larger
+      - traefik.http.middlewares.platform-bff-body.buffering.maxRequestBodyBytes=65536
+      - traefik.http.services.platform-bff.loadbalancer.server.port=8082
+      - traefik.http.services.platform-bff.loadbalancer.healthcheck.path=/actuator/health/readiness
+      - traefik.http.services.platform-bff.loadbalancer.healthcheck.interval=10s
+      # Signing in: limited per source address (429), on top of Keycloak's lock after repeated wrong passwords.
+      # Keep in step with INFRA/platform-infra/traefik/routes/platform-bff.yml
+      - traefik.http.routers.platform-bff-login.rule=Host(`agentweb.platform.localhost`) && Path(`/bff/login`)
+      - traefik.http.routers.platform-bff-login.entrypoints=web
+      - traefik.http.routers.platform-bff-login.priority=21
+      - traefik.http.routers.platform-bff-login.service=platform-bff
+      - traefik.http.routers.platform-bff-login.middlewares=platform-bff-login-rate,platform-bff-body
+      - traefik.http.middlewares.platform-bff-login-rate.ratelimit.average=2
+      - traefik.http.middlewares.platform-bff-login-rate.ratelimit.burst=10
+
+networks:
+  platform-local:
+    external: true
+    name: platform-local
