@@ -35,6 +35,8 @@ docker compose up -d --build   # as a container behind the gateway: the usual lo
 
 Local: **run it as a container** unless platform-core also runs on the host. The platform-core container publishes no port, so a host process cannot reach it at `CORE_URL=http://localhost:8081` (sign-in then answers "not available"); the container reaches it by name. Start the stack (`scripts/up-local.sh --all` in `INFRA\platform-infra`), `platform-core`, then this service. The app is `http://agentweb.platform.localhost` (dashboard) with `/bff` routed here; `traefik/routes/platform-bff.yml` points that at the host process on `PORT` (8082). `KEYCLOAK_CLIENT_SECRET` and `VALKEY_PASSWORD` are the stack's values (never print them).
 
+Stage (a server, not yet run against a real one): `docker compose -f docker-compose.yml -f docker-compose.stage.yml up -d --no-build`. The overlay takes a published image (`APP_IMAGE`), serves `/bff` on the dashboard's host name `APP_HOST` over HTTPS, uses the realm `platform`, sets `COOKIE_SECURE=true`, a memory limit and a restart policy, and limits `/bff/login` to 5 a minute per address. Security headers come from the gateway's entrypoint in `INFRA\platform-infra`.
+
 ## Contract (what the web app relies on)
 
 | Call | Answer |
@@ -53,7 +55,7 @@ Errors are RFC 9457 problems with a `code`. Every write (login and logout too) n
 - **The proxy is an allow-list:** path under `/api/v1/` (checked on the raw text: no `..`, `%2e`, `%2f`, `//`, `;`), methods GET/POST/PUT/PATCH/DELETE, request headers `Accept`, `Content-Type`, `Idempotency-Key`, `X-Tenant-ID` only. The browser's `Authorization` and cookies are never forwarded, and upstream `Set-Cookie` never comes back. Requests over 64 KiB are refused.
 - **A new session id at every sign-in** (session fixation).
 - **No in-process state** (root contract): anything a second instance needs is in the session in Valkey.
-- The gateway rate-limits `/bff/api/v1/memberships/lookup` (finding a person by whole e-mail, to add them) per source address, besides `/bff/login`; keep these limits in step in `docker-compose.yml` and `INFRA/platform-infra/traefik/routes/platform-bff.yml`.
+- The gateway rate-limits `/bff/api/v1/memberships/lookup` (finding a person by whole e-mail, to add them) per source address, besides `/bff/login`; keep these limits in step in `docker-compose.yml` and `INFRA/platform-infra/traefik/routes/platform-bff.yml`. `docker-compose.stage.yml` is stricter on `/bff/login` on purpose (per minute, not per second).
 - Settings come from the environment (`.env.example`), none in code. A new setting needs a placeholder in `application.properties` and a line in `.env.example` and `docker-compose.yml`.
 
 ## Known limits
