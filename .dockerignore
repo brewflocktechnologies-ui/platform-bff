@@ -1,5 +1,17 @@
 .git
+.github
+.gitignore
+.gitattributes
 .env
+.env.*
+!.env.example
 target
 .claude
+.idea
+.vscode
 *.md
+Dockerfile
+.dockerignore
+docker-compose*.yml
+*.log
+logs
