@@ -15,6 +15,7 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.CookieManager;
 import java.net.HttpCookie;
 import java.net.URI;
@@ -38,6 +39,7 @@ class BffIT {
             .withExposedPorts(6379);
     private static FakeServer keycloak;
     private static FakeServer core;
+    private static FakeServer agent;
 
     @LocalServerPort
     private int port;
@@ -51,12 +53,14 @@ class BffIT {
         VALKEY.start();
         keycloak = new FakeServer();
         core = new FakeServer();
+        agent = new FakeServer();
     }
 
     @AfterAll
     static void stop() {
         keycloak.close();
         core.close();
+        agent.close();
         VALKEY.stop();
     }
 
@@ -68,11 +72,15 @@ class BffIT {
         if (keycloak == null) {
             keycloak = new FakeServer();
             core = new FakeServer();
+            agent = new FakeServer();
         }
         registry.add("app.keycloak.realm-url", () -> keycloak.url() + "/realms/test");
         registry.add("app.keycloak.client-id", () -> "platform-bff");
         registry.add("app.keycloak.client-secret", () -> "test-secret");
         registry.add("app.core.url", core::url);
+        registry.add("app.agent.url", agent::url);
+        registry.add("app.agent.stream-idle-timeout", () -> "3s");
+        registry.add("app.agent.stream-timeout", () -> "30s");
         registry.add("app.allowed-origins", () -> ORIGIN);
         registry.add("spring.data.redis.host", VALKEY::getHost);
         registry.add("spring.data.redis.port", () -> VALKEY.getMappedPort(6379));
@@ -83,11 +91,13 @@ class BffIT {
     void fresh() {
         keycloak.seen.clear();
         core.seen.clear();
+        agent.seen.clear();
         issued.set(0);
         cookies = new CookieManager();
         http = HttpClient.newBuilder().cookieHandler(cookies).followRedirects(HttpClient.Redirect.NEVER).build();
         keycloak.handler = this::keycloakAnswer;
         core.handler = this::coreAnswer;
+        agent.handler = s -> Answer.json(200, "[]");
     }
 
     // ---- fakes ----
@@ -415,6 +425,159 @@ class BffIT {
 
         assertThat(reply.status()).isEqualTo(200);
         assertThat(get("/actuator/env").status()).isEqualTo(404);
+    }
+
+    // ---- the AI agent (PRODUCTOPS-52) ----
+
+    @Test
+    void theAgentProxyCallsTheAgentsApiWithTheBearerTokenAndOnlyTheAllowedHeaders() throws Exception {
+        login("admin@example.test", "right");
+        agent.seen.clear();
+        core.seen.clear();
+
+        Reply reply = write("POST", "/bff/agent/conversations?x=1", "{\"title\":\"Hi\"}",
+                Map.of("X-Tenant-ID", "t-1", "Idempotency-Key", "key-12345678", "Authorization", "Bearer forged",
+                        "X-Evil", "1"));
+
+        assertThat(reply.status()).isEqualTo(200);
+        assertThat(reply.header("Cache-Control")).isEqualTo("no-store");
+        assertThat(reply.raw().headers().allValues("Set-Cookie")).noneMatch(c -> c.contains("upstream"));
+        Seen forwarded = agent.seen.getFirst();
+        assertThat(forwarded.method()).isEqualTo("POST");
+        assertThat(forwarded.uri()).isEqualTo("/api/v1/conversations?x=1");
+        assertThat(forwarded.authorization()).startsWith("Bearer h.").doesNotContain("forged");
+        assertThat(forwarded.tenant()).isEqualTo("t-1");
+        assertThat(forwarded.idempotencyKey()).isEqualTo("key-12345678");
+        assertThat(forwarded.cookie()).isNull();
+        assertThat(forwarded.body()).isEqualTo("{\"title\":\"Hi\"}");
+        assertThat(core.seen).isEmpty();
+    }
+
+    @Test
+    void theAgentProxyReachesOnlyTheAgentsApiAndNeverClimbsOut() throws Exception {
+        login("admin@example.test", "right");
+        agent.seen.clear();
+        for (String path : List.of("/bff/agent", "/bff/agent/../actuator", "/bff/agent/%2e%2e/x", "/bff/agent//x",
+                "/bff/agent/a%2Fb", "/bff/agent/x;y=1")) {
+            assertThat(get(path).status()).as(path).isIn(400, 404);
+        }
+        assertThat(agent.seen).isEmpty();
+        assertThat(send("TRACE", "/bff/agent/conversations", null, Map.of()).status()).isNotEqualTo(200);
+    }
+
+    @Test
+    void withoutASessionTheAgentProxyAnswers401SessionExpiredAndCallsNothing() throws Exception {
+        Reply reply = get("/bff/agent/conversations");
+
+        assertThat(reply.status()).isEqualTo(401);
+        assertThat(reply.json()).containsEntry("code", "SESSION_EXPIRED");
+        assertThat(agent.seen).isEmpty();
+    }
+
+    @Test
+    void anOversizedAgentRequestIsRefusedBeforeItReachesTheAgent() throws Exception {
+        login("admin@example.test", "right");
+        agent.seen.clear();
+
+        assertThat(write("POST", "/bff/agent/conversations", "x".repeat(70_000), Map.of()).status()).isEqualTo(413);
+        assertThat(agent.seen).isEmpty();
+    }
+
+    @Test
+    void anEventStreamReachesTheBrowserInPiecesWhileItIsStillBeingWritten() throws Exception {
+        login("admin@example.test", "right");
+        agent.handler = s -> Answer.streamed("text/event-stream", out -> writeDeltas(out, 5, 150));
+
+        long started = System.nanoTime();
+        HttpResponse<InputStream> response = openStream("/bff/agent/conversations/c-1/events");
+        List<Long> arrivedAfter = new java.util.ArrayList<>();
+        try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("data:")) {
+                    arrivedAfter.add((System.nanoTime() - started) / 1_000_000);
+                }
+            }
+        }
+
+        assertThat(response.statusCode()).isEqualTo(200);
+        assertThat(response.headers().firstValue("Content-Type").orElseThrow()).contains("text/event-stream");
+        assertThat(response.headers().firstValue("Content-Length")).isEmpty(); // chunked, not buffered
+        assertThat(arrivedAfter).hasSize(5);
+        // The first delta is in the browser's hands long before the last one is written
+        assertThat(arrivedAfter.getFirst()).isLessThan(arrivedAfter.getLast() / 2);
+        assertThat(arrivedAfter.getLast() - arrivedAfter.getFirst()).isGreaterThan(400L);
+        assertThat(agent.seen.getLast().uri()).isEqualTo("/api/v1/conversations/c-1/events");
+        assertThat(agent.seen.getLast().authorization()).startsWith("Bearer h.");
+    }
+
+    @Test
+    void whenTheBrowserLeavesMidStreamTheUpstreamRequestIsCancelled() throws Exception {
+        login("admin@example.test", "right");
+        java.util.concurrent.CountDownLatch cancelled = new java.util.concurrent.CountDownLatch(1);
+        agent.handler = s -> Answer.streamed("text/event-stream", out -> {
+            try {
+                for (int i = 0; i < 400; i++) {
+                    out.write(("event: message.delta\ndata: {\"n\":" + i + "}\n\n").getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    Thread.sleep(25);
+                }
+            } catch (IOException gone) {
+                cancelled.countDown(); // the proxy closed the upstream stream when the browser left
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        HttpResponse<InputStream> response = openStream("/bff/agent/conversations/c-1/events");
+        InputStream body = response.body();
+        assertThat(body.read()).isNotEqualTo(-1); // the stream is running
+        body.close();                             // the browser goes away
+
+        assertThat(cancelled.await(20, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+    }
+
+    @Test
+    void aStreamThatFallsSilentIsEndedByTheIdleTimeout() throws Exception {
+        login("admin@example.test", "right");
+        agent.handler = s -> Answer.streamed("text/event-stream", out -> {
+            try {
+                out.write("event: message.delta\ndata: {}\n\n".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(30_000); // silence, far past the 3s idle timeout the test configured
+            } catch (IOException | InterruptedException ending) {
+                Thread.currentThread().interrupt();
+            }
+        });
+
+        long started = System.currentTimeMillis();
+        HttpResponse<InputStream> response = openStream("/bff/agent/conversations/c-1/events");
+        try (InputStream body = response.body()) {
+            body.readAllBytes(); // ends when the proxy closes the stream
+        }
+        long took = System.currentTimeMillis() - started;
+
+        assertThat(took).isGreaterThan(2_500L).isLessThan(15_000L);
+    }
+
+    /** `count` server-sent events, `gapMillis` apart, as the agent writes an answer token by token. */
+    private static void writeDeltas(java.io.OutputStream out, int count, long gapMillis) {
+        try {
+            for (int i = 0; i < count; i++) {
+                out.write(("event: message.delta\ndata: {\"text\":\"token-" + i + "\"}\n\n")
+                        .getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(gapMillis);
+            }
+        } catch (IOException | InterruptedException ending) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private HttpResponse<InputStream> openStream(String path) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + path))
+                .header("Accept", "text/event-stream").GET().build();
+        return http.send(request, HttpResponse.BodyHandlers.ofInputStream());
     }
 
     private String cookieValue(String name) {
