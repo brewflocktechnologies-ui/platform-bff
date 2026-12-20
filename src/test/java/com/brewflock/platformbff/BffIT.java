@@ -512,6 +512,30 @@ class BffIT {
     }
 
     @Test
+    void whatTheAgentSaysItIsDecidesTheStreaming_notWhatTheCallerAsksedFor() throws Exception {
+        login("admin@example.test", "right");
+        agent.handler = s -> Answer.streamed("text/event-stream", out -> writeDeltas(out, 4, 150));
+
+        long started = System.nanoTime();
+        // No Accept header at all: the console's own checker sends none, and a stream must still stream
+        var request = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/bff/agent/conversations/c-2/events"))
+                .GET().build();
+        HttpResponse<InputStream> response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        long firstByteAfter;
+        try (InputStream body = response.body()) {
+            assertThat(body.read()).isNotEqualTo(-1);
+            firstByteAfter = (System.nanoTime() - started) / 1_000_000;
+            body.readAllBytes();
+        }
+        long allAfter = (System.nanoTime() - started) / 1_000_000;
+
+        assertThat(response.headers().firstValue("Content-Type").orElseThrow()).contains("text/event-stream");
+        assertThat(response.headers().firstValue("Content-Length")).isEmpty();
+        assertThat(firstByteAfter).isLessThan(allAfter / 2);
+        assertThat(allAfter).isGreaterThan(400L);
+    }
+
+    @Test
     void whenTheBrowserLeavesMidStreamTheUpstreamRequestIsCancelled() throws Exception {
         login("admin@example.test", "right");
         java.util.concurrent.CountDownLatch cancelled = new java.util.concurrent.CountDownLatch(1);

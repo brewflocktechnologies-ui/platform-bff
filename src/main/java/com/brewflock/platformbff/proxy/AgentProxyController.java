@@ -24,6 +24,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -35,11 +36,15 @@ import java.util.concurrent.TimeUnit;
  * means 401 SESSION_EXPIRED.
  *
  * <p>One thing is different. The agent answers `GET /conversations/{id}/events` with `text/event-stream`, and the
- * answer is written into it token by token. A request that asks for that media type is not buffered: the upstream
- * bytes are written to the browser and flushed as they arrive. Writing blocks when the browser is slow, which
- * stops the reading, which is the flow control; when the browser goes away the write fails and the upstream
- * stream is closed, which cancels the upstream request. A watchdog closes it too when nothing has arrived for
- * the idle timeout, or when the whole stream has run past the total one.
+ * answer is written into it token by token. Every GET is therefore opened without reading the body first, and
+ * what the agent says it is deciding what happens next: an event stream is written to the browser and flushed as
+ * the bytes arrive, anything else is read whole as before. The caller's `Accept` header does not come into it —
+ * a client that sends none still gets its stream.
+ *
+ * <p>While a stream runs, writing blocks when the browser is slow, which stops the reading, which is the flow
+ * control; when the browser goes away the write fails and the upstream stream is closed, which cancels the
+ * upstream request. A watchdog closes it too when nothing has arrived for the idle timeout, or when the whole
+ * stream has run past the total one.
  */
 @RestController
 class AgentProxyController {
@@ -79,21 +84,28 @@ class AgentProxyController {
     ResponseEntity<byte[]> forward(HttpServletRequest request, HttpServletResponse response) throws IOException {
         Forwarder.checkMethod(request);
         String target = Forwarder.target(request, PREFIX, "/", BASE);
-        if (wantsEvents(request)) {
-            stream(request, response, target);
-            return null; // the answer has been written already
+        if (!"GET".equals(request.getMethod())) {
+            return forwarder.forward(request, agent, target, Forwarder.readBody(request), REQUEST_HEADERS);
         }
-        return forwarder.forward(request, agent, target, Forwarder.readBody(request), REQUEST_HEADERS);
+        HttpResponse<InputStream> upstream = get(request, target);
+        if (!isEventStream(upstream)) {
+            return Forwarder.respond(upstream.statusCode(), header(upstream), readWhole(upstream.body()));
+        }
+        write(response, upstream);
+        return null; // the answer has been written already
     }
 
-    private static boolean wantsEvents(HttpServletRequest request) {
-        String accept = request.getHeader(HttpHeaders.ACCEPT);
-        return "GET".equals(request.getMethod()) && accept != null
-                && accept.contains(MediaType.TEXT_EVENT_STREAM_VALUE);
+    private static boolean isEventStream(HttpResponse<InputStream> upstream) {
+        return upstream.headers().firstValue(HttpHeaders.CONTENT_TYPE).orElse("").toLowerCase(Locale.ROOT)
+                .startsWith(MediaType.TEXT_EVENT_STREAM_VALUE);
     }
 
-    /** Opens the upstream stream (one refresh and retry if the token is refused), then pumps it to the browser. */
-    private void stream(HttpServletRequest request, HttpServletResponse response, String target) throws IOException {
+    private static java.util.function.Function<String, String> header(HttpResponse<InputStream> upstream) {
+        return name -> upstream.headers().firstValue(name).orElse(null);
+    }
+
+    /** The upstream answer's status and headers; a token the agent refuses is refreshed once and tried again. */
+    private HttpResponse<InputStream> get(HttpServletRequest request, String target) throws IOException {
         HttpResponse<InputStream> upstream = open(request, target, sessions.accessToken(request));
         if (upstream.statusCode() == 401) {
             upstream.body().close();
@@ -103,24 +115,14 @@ class AgentProxyController {
                 throw BffException.sessionExpired();
             }
         }
-        HttpResponse<InputStream> opened = upstream;
-        HttpHeaders headers = Forwarder.responseHeaders(name -> opened.headers().firstValue(name).orElse(null));
-        headers.forEach((name, values) -> response.setHeader(name, values.getFirst()));
-        if (response.getContentType() == null) {
-            response.setContentType(MediaType.TEXT_EVENT_STREAM_VALUE);
-        }
-        // No proxy on the way may hold these bytes back either
-        response.setHeader("X-Accel-Buffering", "no");
-        response.setStatus(opened.statusCode());
-        response.flushBuffer();
-        pump(opened.body(), response.getOutputStream());
+        return upstream;
     }
 
     private HttpResponse<InputStream> open(HttpServletRequest request, String target, String token) {
         HttpHeaders headers = new HttpHeaders();
         Forwarder.requestHeaders(request, REQUEST_HEADERS, headers, token);
         HttpRequest.Builder up = HttpRequest.newBuilder(URI.create(base + target)).GET()
-                // Time to the first byte only; the stream itself is governed by the watchdog below
+                // Time to the first byte only; what follows is governed by the watchdog below
                 .timeout(Duration.ofSeconds(10));
         headers.forEach((name, values) -> up.header(name, values.getFirst()));
         try {
@@ -129,23 +131,26 @@ class AgentProxyController {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            log.warn("platform-aiagent did not answer the stream: {}", e.getClass().getSimpleName());
+            log.warn("platform-aiagent did not answer: {}", e.getClass().getSimpleName());
             throw new BffException(HttpStatus.BAD_GATEWAY, "UPSTREAM_UNAVAILABLE",
                     "The service is not available right now.");
         }
     }
 
+    private void write(HttpServletResponse response, HttpResponse<InputStream> upstream) throws IOException {
+        Forwarder.responseHeaders(header(upstream))
+                .forEach((name, values) -> response.setHeader(name, values.getFirst()));
+        // No proxy on the way may hold these bytes back either
+        response.setHeader("X-Accel-Buffering", "no");
+        response.setStatus(upstream.statusCode());
+        response.flushBuffer();
+        pump(upstream.body(), response.getOutputStream());
+    }
+
     /** Upstream bytes to the browser, flushed as they arrive, until either end stops or a timeout bites. */
     private void pump(InputStream from, OutputStream to) {
         long[] lastByteAt = {System.nanoTime()};
-        long endBy = System.nanoTime() + totalTimeout.toNanos();
-        ScheduledFuture<?> watchdog = watchdogs.scheduleWithFixedDelay(() -> {
-            long now = System.nanoTime();
-            if (now - lastByteAt[0] > idleTimeout.toNanos() || now > endBy) {
-                log.info("closing an idle or overlong agent stream");
-                closeQuietly(from); // makes the read below fail, which ends the pump
-            }
-        }, 1, 1, TimeUnit.SECONDS);
+        ScheduledFuture<?> watchdog = watchdog(from, lastByteAt, totalTimeout);
         try (from) {
             byte[] buffer = new byte[CHUNK];
             int read;
@@ -161,6 +166,32 @@ class AgentProxyController {
         } finally {
             watchdog.cancel(false);
         }
+    }
+
+    /** An ordinary answer, with the idle timeout as its deadline so a silent agent cannot hold the thread. */
+    private byte[] readWhole(InputStream from) {
+        ScheduledFuture<?> watchdog = watchdog(from, new long[]{System.nanoTime()}, idleTimeout);
+        try (from) {
+            return from.readNBytes(Forwarder.MAX_RESPONSE + 1);
+        } catch (IOException e) {
+            log.warn("platform-aiagent stopped answering: {}", e.getClass().getSimpleName());
+            throw new BffException(HttpStatus.BAD_GATEWAY, "UPSTREAM_UNAVAILABLE",
+                    "The service is not available right now.");
+        } finally {
+            watchdog.cancel(false);
+        }
+    }
+
+    /** Closes the upstream stream after `total` in all, or after the idle timeout with nothing arriving. */
+    private ScheduledFuture<?> watchdog(InputStream from, long[] lastByteAt, Duration total) {
+        long endBy = System.nanoTime() + total.toNanos();
+        return watchdogs.scheduleWithFixedDelay(() -> {
+            long now = System.nanoTime();
+            if (now - lastByteAt[0] > idleTimeout.toNanos() || now > endBy) {
+                log.info("closing an idle or overlong call to platform-aiagent");
+                closeQuietly(from); // makes the read fail, which ends the call
+            }
+        }, 1, 1, TimeUnit.SECONDS);
     }
 
     private static void closeQuietly(InputStream stream) {

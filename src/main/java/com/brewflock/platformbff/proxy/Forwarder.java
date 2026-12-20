@@ -99,7 +99,7 @@ public class Forwarder {
                 throw BffException.sessionExpired();
             }
         }
-        return respond(answer);
+        return respond(answer.status(), answer.headers()::getFirst, answer.body());
     }
 
     private Upstream call(HttpServletRequest request, RestClient client, String target, byte[] body,
@@ -121,15 +121,17 @@ public class Forwarder {
         return !"GET".equals(request.getMethod()) && !"DELETE".equals(request.getMethod());
     }
 
-    private static ResponseEntity<byte[]> respond(Upstream answer) {
-        if (answer.body().length > MAX_RESPONSE) {
+    /** A whole answer as this service returns it: only the allowed headers, and never more than MAX_RESPONSE. */
+    static ResponseEntity<byte[]> respond(int status, java.util.function.Function<String, String> upstream,
+                                          byte[] body) {
+        if (body.length > MAX_RESPONSE) {
             throw new BffException(HttpStatus.BAD_GATEWAY, "UPSTREAM_TOO_LARGE", "The answer is too large.");
         }
-        HttpHeaders headers = responseHeaders(answer.headers()::getFirst);
-        if (headers.getContentType() == null && answer.body().length > 0) {
+        HttpHeaders headers = responseHeaders(upstream);
+        if (headers.getContentType() == null && body.length > 0) {
             headers.setContentType(MediaType.APPLICATION_JSON);
         }
-        return new ResponseEntity<>(answer.body(), headers, answer.status());
+        return new ResponseEntity<>(body, headers, status);
     }
 
     /** Only the named headers come back. An upstream Set-Cookie never does. */
