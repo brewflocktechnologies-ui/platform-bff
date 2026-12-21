@@ -8,7 +8,9 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.io.OutputStream;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** A tiny HTTP server for the tests: records what it was sent and answers with what the test says. */
@@ -18,9 +20,18 @@ final class FakeServer implements AutoCloseable {
                 String tenant, String cookie, String body) {
     }
 
-    record Answer(int status, String contentType, String body) {
+    /** `stream` instead of `body` answers chunked: the test writes and flushes what it likes, when it likes. */
+    record Answer(int status, String contentType, String body, Consumer<OutputStream> stream) {
+        Answer(int status, String contentType, String body) {
+            this(status, contentType, body, null);
+        }
+
         static Answer json(int status, String body) {
             return new Answer(status, "application/json", body);
+        }
+
+        static Answer streamed(String contentType, Consumer<OutputStream> stream) {
+            return new Answer(200, contentType, "", stream);
         }
     }
 
@@ -50,6 +61,17 @@ final class FakeServer implements AutoCloseable {
                 h.getFirst("X-Tenant-ID"), h.getFirst("Cookie"), body);
         seen.add(request);
         Answer answer = handler.apply(request);
+        if (answer.stream() != null) {
+            exchange.getResponseHeaders().set("Content-Type", answer.contentType());
+            exchange.sendResponseHeaders(answer.status(), 0); // 0: chunked, as long as the test keeps writing
+            try (OutputStream out = exchange.getResponseBody()) {
+                answer.stream().accept(out);
+            } catch (IOException ending) {
+                // the reader went away; the test asserts on that
+            }
+            exchange.close();
+            return;
+        }
         byte[] bytes = answer.body().getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", answer.contentType());
         exchange.getResponseHeaders().set("Set-Cookie", "upstream=secret");

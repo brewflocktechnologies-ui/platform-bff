@@ -4,7 +4,8 @@
 #   INFRA/platform-infra   scripts/up-local.sh --all
 #
 # Start:  docker compose up --build
-# URL:    http://agentweb.platform.localhost/bff (the dashboard's own host name: one origin, no CORS)
+# URLs:   http://agentweb.platform.localhost/bff (the dashboard's own host name: one origin, no CORS)
+#         http://agent.platform.localhost/bff     (the AI agent console, served by platform-aiagent itself)
 #
 # Values come from .env (copy .env.example). No port is published: the gateway is the only way in.
 name: platform-bff
@@ -22,10 +23,13 @@ services:
       KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-platform-bff}
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:?Set KEYCLOAK_CLIENT_SECRET in .env}
       CORE_URL: http://platform-core-service:8080
+      AGENT_URL: ${AGENT_URL:-http://platform-aiagent:8000}
+      AGENT_STREAM_IDLE_TIMEOUT: ${AGENT_STREAM_IDLE_TIMEOUT:-45s}
+      AGENT_STREAM_TIMEOUT: ${AGENT_STREAM_TIMEOUT:-15m}
       VALKEY_HOST: platform-valkey
       VALKEY_PORT: "6379"
       VALKEY_PASSWORD: ${VALKEY_PASSWORD:?Set VALKEY_PASSWORD in .env}
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://agentweb.platform.localhost}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://agentweb.platform.localhost,http://agent.platform.localhost}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       SESSION_IDLE_TIMEOUT: ${SESSION_IDLE_TIMEOUT:-30m}
     networks:
@@ -60,6 +64,30 @@ services:
       - traefik.http.routers.platform-bff-lookup.middlewares=platform-bff-lookup-rate,platform-bff-body
       - traefik.http.middlewares.platform-bff-lookup-rate.ratelimit.average=1
       - traefik.http.middlewares.platform-bff-lookup-rate.ratelimit.burst=20
+      # The same routers again on the AI agent console's host name (ADR-0014 in AI/platform-aiagent): that host
+      # is `/` the console served by platform-aiagent and `/bff` this service. `/bff/agent/**` is the agent's own
+      # /api/v1/**, which Traefik does not route from outside. Priorities must beat both the agent container's
+      # own router on this host (rule length, 55 as it stands) and the host-process routes in
+      # INFRA/platform-infra/traefik/routes/platform-bff.yml (60, 61).
+      #
+      # No platform-bff-body here on purpose: the buffering middleware holds a whole response back until the
+      # service is done, which kills the event stream of /bff/agent/**. This service caps requests at 64 KiB
+      # itself, and so does the agent.
+      - traefik.http.routers.platform-bff-agenthost.rule=Host(`agent.platform.localhost`) && PathPrefix(`/bff`)
+      - traefik.http.routers.platform-bff-agenthost.entrypoints=web
+      - traefik.http.routers.platform-bff-agenthost.priority=62
+      - traefik.http.routers.platform-bff-agenthost.service=platform-bff
+      - traefik.http.routers.platform-bff-agenthost-login.rule=Host(`agent.platform.localhost`) && Path(`/bff/login`)
+      - traefik.http.routers.platform-bff-agenthost-login.entrypoints=web
+      - traefik.http.routers.platform-bff-agenthost-login.priority=63
+      - traefik.http.routers.platform-bff-agenthost-login.service=platform-bff
+      - traefik.http.routers.platform-bff-agenthost-login.middlewares=platform-bff-login-rate
+      # The e-mail lookup is rate-limited on every host name it can be reached on, or the limit is no limit
+      - traefik.http.routers.platform-bff-agenthost-lookup.rule=Host(`agent.platform.localhost`) && Path(`/bff/api/v1/memberships/lookup`)
+      - traefik.http.routers.platform-bff-agenthost-lookup.entrypoints=web
+      - traefik.http.routers.platform-bff-agenthost-lookup.priority=64
+      - traefik.http.routers.platform-bff-agenthost-lookup.service=platform-bff
+      - traefik.http.routers.platform-bff-agenthost-lookup.middlewares=platform-bff-lookup-rate
 
 networks:
   platform-local:
