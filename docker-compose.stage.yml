@@ -12,6 +12,19 @@ services:
     # The JVM sizes itself to 75% of this; without a limit it would be 75% of the server
     mem_limit: ${APP_MEM_LIMIT:-512m}
     security_opt: ["no-new-privileges:true"]
+    # Production hardening: nothing writable but /tmp, no capabilities, no new privileges, bounded processes and logs
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    pids_limit: 512
+    cpus: ${APP_CPUS:-1.0}
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     environment:
       KEYCLOAK_REALM_URL: http://platform-keycloak:8080/realms/platform
       ALLOWED_ORIGINS: https://${APP_HOST:?Set APP_HOST}
